@@ -1,12 +1,12 @@
 ---
 name: solr
 description: >-
-  How Apache Solr makes documents searchable and durable (soft vs hard commits, commitWithin, autoCommit, autoSoftCommit, openSearcher, the tlog, pysolr commit flags) and how it stores them (segments, merges, TieredMergePolicy, optimize, deleted documents, field definitions). Use when a document is not showing up in search or appears earlier or later than expected, when choosing commit settings, when a commitWithin test is flaky, when pysolr always_commit, commit, softCommit or commitWithin surprise, when changing a field's type, multiValued, docValues or indexed setting or removing a field, when an add fails with HTTP 400 "cannot change field ... to inconsistent index options", "inconsistent doc values type" or "cannot change DocValues type", when an atomic update fails with "unknown field", when only documents with one field fail to index, or when explaining segment counts, deletedDocs, maxDoc vs numDocs, merges, or whether optimize is safe.
+  How Apache Solr makes documents searchable and durable (soft vs hard commits, commitWithin, autoCommit, autoSoftCommit, openSearcher, the tlog, pysolr commit flags), how it stores them (segments, merges, optimize, deleted documents, field definitions), and how phrase-slop queries match. Use when a document is not showing up in search or appears earlier or later than expected, when choosing commit settings, when a commitWithin test is flaky, when pysolr always_commit, commit, softCommit or commitWithin surprise, when changing a field's type, multiValued, docValues or indexed setting or removing a field, when an add fails with HTTP 400 "cannot change field ... to inconsistent index options" or "inconsistent doc values type", when an atomic update fails with "unknown field", when explaining segment counts, deletedDocs, maxDoc vs numDocs, merges or optimize, or when explaining a proximity query ("term1 term2"~N, edismax ps/pf).
 ---
 
 # Solr
 
-Verified against Solr [9.10.1](https://github.com/apache/solr/tree/releases/solr/9.10.1) (`CommitTracker.java`, `DirectUpdateHandler2.java`, `SolrConfig.java`, `SolrCore.java`), Lucene [9.12.3](https://github.com/apache/lucene/tree/releases/lucene/9.12.3) (`IndexWriter.java`, `IndexingChain.java`, `FieldInfos.java`, `SegmentMerger.java`, `TieredMergePolicy.java`) and pysolr [3.11.0](https://github.com/django-haystack/pysolr/tree/v3.11.0), with timings and errors measured on a live 9.10.1 node and schema-change errors also on Solr 8.11.4. Line-level source links are in the reference files.
+Verified against Solr [9.10.1](https://github.com/apache/solr/tree/releases/solr/9.10.1) (`CommitTracker.java`, `DirectUpdateHandler2.java`, `SolrConfig.java`, `SolrCore.java`), Lucene [9.12.3](https://github.com/apache/lucene/tree/releases/lucene/9.12.3) (`IndexWriter.java`, `IndexingChain.java`, `FieldInfos.java`, `SegmentMerger.java`, `TieredMergePolicy.java`) and pysolr [3.11.0](https://github.com/django-haystack/pysolr/tree/v3.11.0), with timings and errors measured on a live 9.10.1 node and schema-change errors also on Solr 8.11.4. Proximity search is verified against Lucene 9.12.3 source (`SloppyPhraseMatcher.java`, `PhrasePositions.java`, `PhraseQuery.java`) and measured on Solr 9.10.1 and 8.11.4, with identical results. Line-level source links are in the reference files.
 
 ## Rules
 
@@ -48,6 +48,17 @@ Verified against Solr [9.10.1](https://github.com/apache/solr/tree/releases/solr
 28. Do not use `optimize` or `expungeDeletes` to remove an old definition; merges copy it into the new segment.
 29. Keep a removed stored field's definition in the schema until every document has been fully re-sent without it. Atomic updates rebuild documents from stored values, including fields the schema dropped, and fail with `unknown field 'f'` until then.
 
+### Proximity search (`"term1 term2"~N`)
+
+30. Write the phrase in quotes with `~N` and treat `N` as a maximum: a document that needs less also matches, raising `N` only adds matches, and `~0` is the plain phrase. Without the quotes there is no positional check.
+31. Compute the slop a document needs as the largest minus the smallest of `docPosition - queryPosition` over the query terms (`SloppyPhraseMatcher.matchLength`), using the best occurrence of a term that appears more than once. Do not use the number of words between the terms, or the minimum total distance the terms travel to line up; that equals the spread for two and three terms and is larger from four.
+32. For terms in query order, count the total number of words inserted between them. `"a b c d"` needs 2 for `a b x x c d` and also 2 for `a x b c x d`.
+33. Add 2 for a swapped pair: adjacent swapped terms need 2, and `k` words between them need `k + 2`. `"a b"~1` does not match a value where `b` directly precedes `a` (and no `a b` pair occurs elsewhere in it); to accept both orders with up to `k` words between, use `~(k + 2)`.
+34. Count stopwords that the analyzer drops as positions, in the document and in the query phrase. `red and the green` needs slop 2 for `"red green"`, and `"red the green"` is parsed as `"red ? green"` (offsets 0 and 2), so it matches `red pie green` at `~0` but not `red green`. The index analyzer fixes the document's positions at index time, so reindex after an analysis change (rule 24).
+35. Keep `N` below `positionIncrementGap` (100 in `text_en`) to stay inside one value of a multi-valued field; two single-token values need `~100`.
+36. Do not read the slop as a rank guarantee. Each matching window adds `1 / (1 + matchLength)` to the phrase frequency, which then goes through BM25 saturation and length norm, so a short field with a looser match can outrank a long field with an exact one, and raising `N` can reorder documents that already matched.
+37. In edismax, use `pf` with `ps` only to boost (`title:"a b"~3`); it does not filter. Put the quoted `"a b"~N` in `q` to require proximity.
+
 ## Debug procedure
 
 ### A document is not visible
@@ -74,6 +85,15 @@ Verified against Solr [9.10.1](https://github.com/apache/solr/tree/releases/solr
 4. Otherwise choose a fix (rules 25-26). For the same name, delete, rerun step 2 until no segment lists the old definition, RELOAD, then reindex.
 5. Verify: add one document with the field, then rerun step 2; the newest segment must show the new definition.
 
+### A proximity query matches too little or too much
+
+1. See the stored positions of the document's value:
+   `curl -s -G 'http://localhost:8983/solr/<core>/analysis/field' --data-urlencode 'analysis.fieldname=<field>' --data-urlencode 'analysis.fieldvalue=<text>' -d wt=json`
+   Read `position` on each token of the last `index` stage. Dropped stopwords are missing from the list but their numbers are skipped.
+2. Do the same for the query phrase (use the `query` stage, or `debugQuery=true` and read the parsed `PhraseQuery`, where a dropped stopword shows as `?`). Number the query terms by their position in the analyzed phrase, counting dropped stopwords. Subtract that number from each term's document position; the slop needed is the largest result minus the smallest (rule 31).
+3. Compare with `N`: needed `<= N` matches. For a multi-valued field, a later value starts after the end of the previous value (its last position plus one, trailing stopwords included) plus `positionIncrementGap`; the analysis API restarts at 1 for every value, so add that start, not the gap alone (rule 35).
+4. Measure your own query: run `select` with `q=<field>:"t1 t2"~N` and `fq=id:<doc id>` for increasing `N` until `numFound` is 1. To check the rule against Solr on a core, run `uv run scripts/proximity_slop.py http://localhost:8983/solr/<core> --field <text field>`; it prints the needed slop for ten built-in cases beside Solr's own answer.
+
 ## Choosing settings
 
 | Goal                                      | Setting                                                                     |
@@ -88,4 +108,6 @@ Verified against Solr [9.10.1](https://github.com/apache/solr/tree/releases/solr
 - `references/commits.md`: the full commit model with measured timings, quoted Solr and pysolr source with line links, crash behaviour, and how to write non-flaky `commitWithin` tests. Read it when the commit rules do not explain an observed timing, or when you need to cite the source.
 - `references/segments.md`: how a core is split into segments, with diagrams of flush, delete, merge and the field table; commit points and `.liv` generations; when merges run and how `TieredMergePolicy` budgets and scores them (Solr 9 and 8 defaults); merged sizes and `optimize` costs, measured; the two document invariants (fields never exceed the table, one document never spans segments); how to read `/admin/segments` flags; and a Docker walkthrough. Read it to explain segment counts, deleted documents, index growth, merge behaviour, or why a field definition outlives its documents.
 - `references/field-type-changes.md`: every schema change that fails with its exact Solr 9 and Solr 8 message, why deleting documents, merging and `delete *:*` do not clear the old definition, how RELOAD does, why removing a stored field breaks atomic updates, a fix decision chart, and a Docker reproduction. Read it before changing or removing an indexed field, or when an add fails with `cannot change field` or an atomic update with `unknown field`.
+- `references/proximity-search.md`: the quoted Lucene source behind the spread rule and the scoring, two worked calculations, a measured table where "sum of moves" and the spread differ, repeated terms, stopword (document and query side), multi-valued and scoring effects, and edismax `pf`/`ps`. Read it to explain or choose `~N`, or when a phrase-slop query matches differently from expected.
+- `scripts/proximity_slop.py`: indexes ten throwaway documents (ids starting `proximity-slop.`), finds the smallest `N` that matches each, prints it beside the rule's value, and deletes them. Run it with `uv run scripts/proximity_slop.py <core-url> [--field <text field>]`.
 - `scripts/field_segments.py`: lists a core's segments, or per segment how a field is defined, decoded into the terms Lucene's errors use. Run it with `uv run scripts/field_segments.py <core-url> [field ...]`.
