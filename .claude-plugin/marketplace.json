@@ -45,7 +45,7 @@
     },
     {
       "name": "postgres",
-      "description": "PostgreSQL internals: transactions, locking, indexes, and more",
+      "description": "PostgreSQL internals: transactions, locking, indexes, roles, and more",
       "homepage": "https://github.com/DhavalGojiya/skills/tree/main/skills/postgres",
       "repository": "https://github.com/DhavalGojiya/skills",
       "source": "./",

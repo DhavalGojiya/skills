@@ -1,11 +1,11 @@
 ---
 name: postgres
-description: PostgreSQL behaviour that bites applications, covering transactions and the aborted state, isolation levels and serialization failures, row locks and uncommitted writes (FOR UPDATE vs SELECT, multi-row UPDATE waits, SKIP LOCKED, deadlocks, lost updates), the lock queue behind DDL and every timeout setting, and CREATE INDEX CONCURRENTLY with invalid indexes. Use on "current transaction is aborted, commands ignored until end of transaction block", "could not serialize access", "deadlock detected", "could not obtain lock on row", "canceling statement due to lock timeout" or "statement timeout", "terminating connection due to idle-in-transaction timeout", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block", an INVALID index, a COMMIT answered with ROLLBACK, sessions stuck idle in transaction, queries piling up behind an ALTER TABLE, writes lost when a connection closes, concurrent updates that overwrite each other or update 0 rows, a SELECT returning an old value, or a stalled multi-row UPDATE.
+description: PostgreSQL behaviour that bites applications, covering transactions, isolation levels, row locks and uncommitted writes, the lock queue behind DDL, timeouts, CREATE INDEX CONCURRENTLY, and roles, users, superusers, inheritance and table or column grants. Use when creating a role or read-only user, hiding columns, or auditing access, and on "permission denied for table", "password authentication failed", "role is not permitted to log in", "role does not exist", "current transaction is aborted", "could not serialize access", "deadlock detected", "could not obtain lock on row", "canceling statement due to lock timeout" or "statement timeout", "idle-in-transaction timeout", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block", an INVALID index, a COMMIT answered with ROLLBACK, sessions idle in transaction, queries piling up behind an ALTER TABLE, writes lost on close, concurrent updates that overwrite each other or update 0 rows, a stalled multi-row UPDATE, or a REVOKE that changes nothing.
 ---
 
-# PostgreSQL transactions, locks and index builds
+# PostgreSQL transactions, locks, index builds and roles
 
-Verified by experiment, with statement sequences read from the server log (`log_statement = all`) and lock modes, wait events, phases and catalog flags read from `pg_locks`, `pg_stat_activity`, `pg_stat_progress_create_index` and `pg_index` during the runs. Transactions, row locks and concurrent index builds were measured on PostgreSQL 16.15 and 18.6 with psycopg2 2.9.13, psycopg 3.3.6 and `psql`; isolation levels and the lock queue and timeouts on 18.6 with psycopg 3.3.6. Uncommitted writes, row-by-row updates and `FOR UPDATE` waits were measured on PostgreSQL 16.16 and 18.7 with psycopg 3.3.10 (`scripts/check_row_by_row_update.py`). Details and links to the PostgreSQL docs are in `references/`.
+Verified by experiment, with statement sequences read from the server log (`log_statement = all`) and lock modes, wait events, phases and catalog flags read from `pg_locks`, `pg_stat_activity`, `pg_stat_progress_create_index` and `pg_index` during the runs. Transactions, row locks and concurrent index builds were measured on PostgreSQL 16.15 and 18.6 with psycopg2 2.9.13, psycopg 3.3.6 and `psql`; isolation levels and the lock queue and timeouts on 18.6 with psycopg 3.3.6. Uncommitted writes, row-by-row updates and `FOR UPDATE` waits were measured on PostgreSQL 16.16 and 18.7 with psycopg 3.3.10 (`scripts/check_row_by_row_update.py`), and so were roles and privileges (`scripts/check_roles_and_privileges.py`). Details and links to the PostgreSQL docs are in `references/`.
 
 ## Transactions
 
@@ -64,24 +64,39 @@ Verified by experiment, with statement sequences read from the server log (`log_
 38. `CREATE INDEX ... IF NOT EXISTS` skips a same-named invalid index with only a notice. After any failed build, check `indisvalid` before trusting a rerun.
 39. Repair an invalid index once the cause is gone (duplicates removed, blocker ended): `REINDEX INDEX CONCURRENTLY <name>`, or `DROP INDEX CONCURRENTLY <name>` and build it again. Run each as its own statement.
 
+## Roles and privileges
+
+40. A user is a role with `LOGIN`, and a group is a role with members; there is one kind of object. Roles are shared by the whole server, while table and schema grants belong to one database, so connect to the right database before running `GRANT`.
+41. A superuser skips every check except `LOGIN`. Test grants by logging in as the role itself: a superuser session hides missing grants, and it can `SET ROLE` into anything.
+42. `GRANT` only adds and `REVOKE` removes only the grant it names; there is no deny. Access that comes from a group, `pg_read_all_data` or `PUBLIC` survives a `REVOKE` from the member. To match a list exactly, run `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM <role>` and the grants in one transaction.
+43. To hide columns, grant only the allowed ones: `GRANT SELECT (id, name) ON t TO r`. `GRANT SELECT ON t` followed by `REVOKE SELECT (secret) ON t` silently leaves `secret` readable. A table grant also covers columns added later; a column grant does not, and makes `SELECT *` fail.
+44. Members inherit privileges and owner's rights, never attributes (`SUPERUSER`, `CREATEDB`), which need `SET ROLE`. `ALTER ROLE ... SET` values apply only when that role itself logs in, not by inheritance or `SET ROLE`.
+45. Build a read-only role from an allowlist of `SELECT` grants and let it own nothing. `default_transaction_read_only = on` is only a default the session can turn off, and a table's owner can always grant itself back what you revoke; move ownership with `ALTER TABLE ... OWNER TO`.
+46. Do not judge a role by its name (`_ro`, `admin`). Check `pg_roles`, memberships, ownership and `has_table_privilege()`.
+47. `password authentication failed for user "x"` also means the role does not exist or its password expired; the server log says which. `role "x" is not permitted to log in` means the password was right and `LOGIN` is missing.
+
 ## Debug procedure
 
-1. Find sessions holding a transaction open, oldest first:
-   `SELECT pid, usename, state, backend_xmin, xact_start, left(query, 60) FROM pg_stat_activity WHERE state LIKE 'idle in transaction%' ORDER BY xact_start;`
-2. Find sessions waiting for a lock, and who blocks them (a row-lock wait shows as `Lock` / `transactionid`, a table-lock wait as `Lock` / `relation`):
-   `SELECT pid, wait_event_type, wait_event, pg_blocking_pids(pid) AS blocked_by, left(query, 60) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;`
-3. Find the root blocker of a queue: a session that blocks others but is not blocked itself. Queued readers name the waiting `ALTER`, not the idle session behind it:
-   `SELECT a.pid, a.state, now() - a.xact_start AS xact_age, left(a.query, 60) FROM pg_stat_activity a WHERE a.pid IN (SELECT unnest(pg_blocking_pids(w.pid)) FROM pg_stat_activity w) AND cardinality(pg_blocking_pids(a.pid)) = 0;`
-4. See which locks are held or awaited on a table:
-   `SELECT pid, mode, granted FROM pg_locks WHERE relation = '<table>'::regclass;`
-5. Watch a concurrent build, and see who it is waiting for:
-   `SELECT pid, phase, current_locker_pid, blocks_done, blocks_total, tuples_done, tuples_total FROM pg_stat_progress_create_index;`
-6. List invalid indexes:
-   `SELECT c.relname, t.relname AS table, i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid WHERE NOT i.indisvalid;`
-7. Check a driver connection's transaction state: psycopg 3 `conn.info.transaction_status` (`IDLE`, `INTRANS`, `INERROR`); psycopg2 `conn.get_transaction_status()` (`0` idle, `2` in transaction, `3` in error). In `psql`, the default prompt shows `*` inside a transaction and `!` inside a failed one.
-8. To see exactly what a client sends, run a test server with `-c log_statement=all` and read its log for `BEGIN`, `SAVEPOINT`, `COMMIT` and `ROLLBACK`. Set `log_lock_waits = on` to log every lock wait longer than `deadlock_timeout`.
-9. See which rows a blocked multi-row `UPDATE` has already written and locked, and which rows are still free (this takes and releases a lock on the free rows):
-   `SELECT id FROM <table> ORDER BY id FOR UPDATE SKIP LOCKED;`
+01. Find sessions holding a transaction open, oldest first:
+    `SELECT pid, usename, state, backend_xmin, xact_start, left(query, 60) FROM pg_stat_activity WHERE state LIKE 'idle in transaction%' ORDER BY xact_start;`
+02. Find sessions waiting for a lock, and who blocks them (a row-lock wait shows as `Lock` / `transactionid`, a table-lock wait as `Lock` / `relation`):
+    `SELECT pid, wait_event_type, wait_event, pg_blocking_pids(pid) AS blocked_by, left(query, 60) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;`
+03. Find the root blocker of a queue: a session that blocks others but is not blocked itself. Queued readers name the waiting `ALTER`, not the idle session behind it:
+    `SELECT a.pid, a.state, now() - a.xact_start AS xact_age, left(a.query, 60) FROM pg_stat_activity a WHERE a.pid IN (SELECT unnest(pg_blocking_pids(w.pid)) FROM pg_stat_activity w) AND cardinality(pg_blocking_pids(a.pid)) = 0;`
+04. See which locks are held or awaited on a table:
+    `SELECT pid, mode, granted FROM pg_locks WHERE relation = '<table>'::regclass;`
+05. Watch a concurrent build, and see who it is waiting for:
+    `SELECT pid, phase, current_locker_pid, blocks_done, blocks_total, tuples_done, tuples_total FROM pg_stat_progress_create_index;`
+06. List invalid indexes:
+    `SELECT c.relname, t.relname AS table, i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid WHERE NOT i.indisvalid;`
+07. Check a driver connection's transaction state: psycopg 3 `conn.info.transaction_status` (`IDLE`, `INTRANS`, `INERROR`); psycopg2 `conn.get_transaction_status()` (`0` idle, `2` in transaction, `3` in error). In `psql`, the default prompt shows `*` inside a transaction and `!` inside a failed one.
+08. To see exactly what a client sends, run a test server with `-c log_statement=all` and read its log for `BEGIN`, `SAVEPOINT`, `COMMIT` and `ROLLBACK`. Set `log_lock_waits = on` to log every lock wait longer than `deadlock_timeout`.
+09. See which rows a blocked multi-row `UPDATE` has already written and locked, and which rows are still free (this takes and releases a lock on the free rows):
+    `SELECT id FROM <table> ORDER BY id FOR UPDATE SKIP LOCKED;`
+10. Explain a `permission denied`, or access that should not exist. Check who you are, the effective privilege, then the memberships:
+    `SELECT session_user, current_user;`
+    `SELECT has_table_privilege('<role>', '<table>', 'SELECT'), has_any_column_privilege('<role>', '<table>', 'SELECT');`
+    `SELECT roleid::regrole, inherit_option, set_option FROM pg_auth_members WHERE member = '<role>'::regrole;`
 
 ## References
 
@@ -91,5 +106,7 @@ Verified by experiment, with statement sequences read from the server log (`log_
 - `references/uncommitted-writes-and-row-by-row-updates.md`: process A with an open transaction against process B with a plain `SELECT`, an autocommit `UPDATE`, a multi-row `UPDATE` with an `OR`, and `SELECT ... FOR UPDATE`: own-write visibility, how the waiting statement resumes (row by row, which rows are rechecked, rollback and cancel), the lock held from statement 12 of 40, lost updates with and without `FOR UPDATE`, `SKIP LOCKED` for `UPDATE`, and foreign keys against an uncommitted parent, as timelines with measured results. Read it when a statement waits, returns an old value, or updates fewer rows than expected.
 - `references/lock-queue-and-timeouts.md`: the lock-queue outage (an `ALTER` waiting behind an idle-in-transaction reader blocks every new query), reading `pg_locks`, `pg_blocking_pids()` and `log_lock_waits`, cancel vs terminate, each timeout with its error text, SQLSTATE and effect on the session, `SET` vs `SET LOCAL`, the `lock_timeout` and retry pattern for DDL, and the table lock each common DDL takes. Read it before running DDL on a busy table, or when queries pile up behind a migration.
 - `references/concurrent-indexes.md`: plain vs concurrent builds, lock modes, the build's phases and what blocks each, invalid indexes, `IF NOT EXISTS`, monitoring and repair. Read it before building an index on a busy table, or when a build hangs or fails.
+- `references/roles-and-privileges.md`: roles from the beginning, with diagrams: role vs user vs group, `pg_roles` and the other catalog views, what each login error means, superuser, who can create roles, membership, `INHERIT` and `SET ROLE`, table and column grants, ownership, a read-only role recipe, audit queries, and recovering a server whose only superuser cannot log in. Read it to explain roles to someone, before creating or restricting a role, or when access is wrongly denied or allowed.
+- `scripts/check_roles_and_privileges.py`: runs the 12 scenarios of that reference against a disposable server (`uv run scripts/check_roles_and_privileges.py --postgres <url>`).
 - `scripts/check_row_by_row_update.py`: runs the 18 scenarios of that reference against a disposable server (`uv run scripts/check_row_by_row_update.py --postgres <url>`).
 - For Django-specific behaviour (`atomic()`, `ATOMIC_REQUESTS`, migrations, `AddIndexConcurrently`, bulk operations), use the `django` skill.
