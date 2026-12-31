@@ -1,12 +1,12 @@
 ---
 name: django
 description: >-
-  Django on PostgreSQL: transactions (autocommit, atomic() and savepoints, select_for_update, on_commit, ATOMIC_REQUESTS, isolation levels), migrations (how migrate wraps each file, locks and table rewrites, CONCURRENTLY indexes, the lost django_migrations row), bulk operations (bulk_create upserts, bulk_update, update(), get_or_create races, delete()) and connections across fork(). Use when deciding where atomic() goes, on TransactionManagementError, "current transaction is aborted", "could not serialize access", "canceling statement due to lock timeout" during migrate, "CREATE INDEX CONCURRENTLY cannot run inside a transaction block", "there is no unique or exclusion constraint matching the ON CONFLICT specification", "ON CONFLICT DO UPDATE command cannot affect row a second time", "server closed the connection unexpectedly" after a fork, when a migration stalls the site or never stays applied, concurrent updates overwrite each other, forked processes swap query results, or a job runs before its rows commit.
+  Django: app loading (INSTALLED_APPS, apps.py, AppConfig name and label, ready()), transactions (atomic(), savepoints, select_for_update, on_commit), migrations (locks, CONCURRENTLY indexes, lost django_migrations row), bulk operations (upserts, update(), get_or_create races, delete()) and connections across fork(), on PostgreSQL. Use when ready() never runs, on "Application labels aren't unique", "Cannot import ... Check that ... name is correct", "doesn't declare an explicit app_label", when deciding where atomic() goes, on TransactionManagementError, "current transaction is aborted", "could not serialize access", "canceling statement due to lock timeout", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block", "no unique or exclusion constraint matching the ON CONFLICT specification", "cannot affect row a second time", "server closed the connection unexpectedly" after a fork, or a migration stalls or never stays applied, updates overwrite each other, or a job runs before its rows commit.
 ---
 
-# Django on PostgreSQL: transactions, migrations, bulk operations and forked connections
+# Django: app loading, transactions, migrations, bulk operations and forked connections
 
-Verified against Django [6.1.2](https://github.com/django/django/tree/6.1.2) source and identical on 5.2.17. Transaction and migration-transaction rules were reproduced on psycopg2 2.9.13 and psycopg 3.3.6 against PostgreSQL 16.15 and 18.6; the schema-change, bulk-operation and isolation-level rules on PostgreSQL 18.6 with Django 6.1.2 and psycopg 3.3.6. The SQL was read from PostgreSQL's statement log. The fork rules were reproduced with `scripts/check_fork_connections.py` on psycopg2 2.9.13 and psycopg 3.3.6 against PostgreSQL 16, on Django 6.1.2 and 5.2.17. Line-level source links, logged SQL and diagrams are in `references/`.
+Verified against Django [6.1.2](https://github.com/django/django/tree/6.1.2) source and identical on 5.2.17. Transaction and migration-transaction rules were reproduced on psycopg2 2.9.13 and psycopg 3.3.6 against PostgreSQL 16.15 and 18.6; the schema-change, bulk-operation and isolation-level rules on PostgreSQL 18.6 with Django 6.1.2 and psycopg 3.3.6. The SQL was read from PostgreSQL's statement log. The fork rules were reproduced with `scripts/check_fork_connections.py` on psycopg2 2.9.13 and psycopg 3.3.6 against PostgreSQL 16, on Django 6.1.2 and 5.2.17. The app-loading rules were reproduced with `scripts/check_app_loading.py` on Django 5.2.20 and 6.1.2, with identical results. Line-level source links, logged SQL and diagrams are in `references/`.
 
 ## Transaction rules
 
@@ -69,7 +69,25 @@ Verified against Django [6.1.2](https://github.com/django/django/tree/6.1.2) sou
 45. Or close the connections in the parent before forking, with `connections.close_all()`. The child inherits no open socket, and the parent reconnects in a new session on its next query.
 46. Keep in-memory SQLite connections in the child: Django ignores `close()` on them, and dropping one leaves the child with an empty database. Drop file-based SQLite connections like PostgreSQL ones.
 
+## App loading rules
+
+47. An `INSTALLED_APPS` entry is a package path (`"shop"`) or a config class path (`"shop.apps.ShopConfig"`). `AppConfig.create()` tries `import_module(entry)`, then `import_string(entry)`, and raises only if both fail.
+48. A package entry uses the config class in `<package>.apps`: the only `AppConfig` subclass visible there, or the one with `default = True`. A class path uses exactly that class.
+49. When a package entry picks no class, Django uses a plain `AppConfig` with no error, so your `label` and `ready()` are lost. That happens with two subclasses and no `default = True`, a single one with `default = False`, or an imported base class in `apps.py`, which counts as a second one. `default_app_config` is ignored since Django 4.1.
+50. Never write `"shop.apps"`. It loads as a plain `AppConfig` named `shop.apps` with label `apps`: `ready()` doesn't run and importing a model raises `RuntimeError: ... doesn't declare an explicit app_label and isn't in an application in INSTALLED_APPS.`
+51. `ready()` runs for every app however the entry is written. If yours doesn't run, check which class was loaded, not the entry style.
+52. `name` is the full import path from `sys.path`: for `dashboard/offers/` it is `"dashboard.offers"`. A short `"offers"` raises `Cannot import 'offers'`, or silently points the app at another top-level `offers` package that isn't installed.
+53. Every `name` and every `label` must be unique. `label` defaults to the last part of `name`, so give a nested app its own (`label = "dashboard_offers"`) when another app ends in the same word.
+54. Don't change the label of an app with models: table names are `<label>_<model>` and applied migrations are recorded by label.
+
 ## Debug procedure
+
+### App loading
+
+1. See what each entry became:
+   `python manage.py shell -c "from django.apps import apps; [print(type(c).__module__, type(c).__name__, c.name, c.label, c.path) for c in apps.get_app_configs()]"`
+2. `django.apps.config AppConfig` on your own app means its class was not picked. Check the entry for a trailing `.apps`, and `apps.py` for a second `AppConfig` subclass, imported ones included.
+3. Run `uv run scripts/check_app_loading.py` to see every entry form and failure on the pinned Django.
 
 ### Transactions
 
@@ -95,7 +113,9 @@ Verified against Django [6.1.2](https://github.com/django/django/tree/6.1.2) sou
 2. Map sessions to processes from outside: `SELECT pid, client_port, backend_start, state FROM pg_stat_activity WHERE datname = current_database();` and `ss -tnp '( dport = :5432 )'`. A socket listed under two pids is shared.
 3. Run `uv run scripts/check_fork_connections.py --postgres <url>` against a disposable database to see each rule on the installed Django and driver.
 
-## Script
+## Scripts
+
+`scripts/check_app_loading.py` writes 32 small projects to temporary directories, runs `django.setup()` on each and prints the config class, `name`, `label` and folder of every app, or the error. It needs no database. Add `--with django==6.1.2` to `uv run` to test another version.
 
 `scripts/check_fork_connections.py` opens a connection, forks, and reports for each cleanup (delete, `close_old_connections()` with `CONN_MAX_AGE` `0` and `None`, deleting every initialized connection, `close_all()` before forking, no cleanup) whether the parent's session survives, plus how many answers each process gets wrong when both use the inherited connection at once. It uses psycopg2; add `--with "psycopg[binary]==3.3.6"` to `uv run` for psycopg 3:
 
@@ -105,6 +125,7 @@ uv run scripts/check_fork_connections.py --postgres postgresql://postgres:test@1
 
 ## References
 
+- `references/app-loading.md`: the three ways to write an entry, `AppConfig.create()` step by step with the source at each line, the registry's three phases, choosing between several classes, `ready()`, `name` and `label`, apps one folder down, and all 32 measured cases. Read it when an app loads the wrong class, `ready()` never runs, or two apps clash.
 - `references/transactions.md`: autocommit (PEP 249 vs Django), `atomic()`, savepoints, recovering from errors, PostgreSQL's aborted state, `savepoint=False`, `durable`, `on_commit`, `ATOMIC_REQUESTS`, `select_for_update()` and the lost-update race, `AUTOCOMMIT: False`, with logged SQL and diagrams. Read it for anything about transactions in application code.
 - `references/transactions-in-migrate.md`: how `migrate` runs one file: `apply_migration`, the schema editor's transaction, every `atomic` / `RunPython(atomic=...)` combination, deferred SQL, MySQL and SQLite. Read it to predict what a migration does inside a transaction.
 - `references/concurrent-indexes.md`: migration templates for indexes on large tables, shapes that fail, what blocks a concurrent build, and how to find and repair invalid indexes. Read it before writing an index migration.

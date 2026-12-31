@@ -34,7 +34,7 @@
     },
     {
       "name": "django",
-      "description": "Django internals: the ORM, transactions, migrations, and more",
+      "description": "Django internals: app loading, the ORM, transactions, migrations, and more",
       "homepage": "https://github.com/DhavalGojiya/skills/tree/main/skills/django",
       "repository": "https://github.com/DhavalGojiya/skills",
       "source": "./",
